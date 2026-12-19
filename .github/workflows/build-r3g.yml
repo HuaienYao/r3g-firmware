@@ -1,0 +1,451 @@
+name: Build R3G firmware (ImmortalWrt 24.10 full)
+
+# Xiaomi Mi Router 3G (mir3g, ramips/mt7621, 256MB RAM, 128MB NAND)
+# Full-feature build: everything preinstalled in squashfs, no feature cuts.
+# Two-stage build with Actions-cache handoff (AX3000T run #9 hit the
+# 350m single-job limit with zero compile errors; run #10 succeeded
+# with this split). Stage 1: tools/toolchain/kernel. Stage 2: packages+image.
+# No passwords/subscriptions/nodes/keys in this repo or workflow.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-r3g.yml'
+
+jobs:
+  stage1:
+    name: Stage 1 (tools/toolchain/kernel)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost \
+            /usr/share/swift /usr/local/share/powershell /opt/microsoft \
+            /usr/local/lib/node_modules /opt/az /usr/share/miniconda \
+            /opt/google/chrome /usr/local/share/chromium
+          sudo docker system prune --all --force --volumes || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gcc-multilib g++-multilib gettext \
+            genisoimage git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool llvm lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf \
+            python3 python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          sudo apt-get clean
+          df -h /
+
+      - name: Clone source (ImmortalWrt 24.10)
+        run: |
+          git clone --depth 1 -b openwrt-24.10 https://github.com/immortalwrt/immortalwrt.git openwrt
+          cd openwrt && git log -1 --format='%H %cs %s'
+          grep -A4 'define Device/xiaomi_mi-router-3g$' target/linux/ramips/image/mt7621.mk
+
+      - name: Add feeds (passwall/openclash/ssr-plus/adguardhome/mosdns)
+        run: |
+          cd openwrt
+          # Official proxy feeds first (priority over duplicates in
+          # immortalwrt luci/packages and kenzo/small), kenzo/small last
+          # only to supply luci-app-adguardhome / luci-app-mosdns.
+          sed -i '1i src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main' feeds.conf.default
+          sed -i '2i src-git passwall https://github.com/Openwrt-Passwall/openwrt-passwall.git;main' feeds.conf.default
+          sed -i '3i src-git passwall2 https://github.com/Openwrt-Passwall/openwrt-passwall2.git;main' feeds.conf.default
+          sed -i '4i src-git openclash https://github.com/vernesong/OpenClash.git;master' feeds.conf.default
+          sed -i '5i src-git helloworld https://github.com/fw876/helloworld.git;master' feeds.conf.default
+          cat >> feeds.conf.default <<'EOF'
+          src-git kenzo https://github.com/kenzok8/openwrt-packages.git;master
+          src-git small https://github.com/kenzok8/small.git;master
+          EOF
+          cat feeds.conf.default
+          ./scripts/feeds update -a
+          # AX run #8: passwall main xray-core 26.11.9 needs Go >= 1.27,
+          # builder Go is 1.26.x. Pin last Go-1.26 xray-core (26.7.28),
+          # keep full PassWall/PassWall2 -- do not drop xray.
+          sed -i 's/^PKG_VERSION:=.*/PKG_VERSION:=26.7.28/' feeds/passwall_packages/xray-core/Makefile
+          sed -i 's/^PKG_HASH:=.*/PKG_HASH:=a9afe86349c7bd3e6cae60125e62a5ada09d102e1a2760623e77c24a84dbfb46/' feeds/passwall_packages/xray-core/Makefile
+          grep -qx 'PKG_VERSION:=26.7.28' feeds/passwall_packages/xray-core/Makefile
+          grep -qx 'PKG_HASH:=a9afe86349c7bd3e6cae60125e62a5ada09d102e1a2760623e77c24a84dbfb46' feeds/passwall_packages/xray-core/Makefile
+          # Newer Go for passwall cores (sbwml 26.x, as on AX).
+          rm -rf feeds/packages/lang/golang
+          git clone --depth 1 -b 26.x https://github.com/sbwml/packages_lang_golang.git feeds/packages/lang/golang
+          grep -E 'GO_VERSION_(MAJOR_MINOR|PATCH)' feeds/packages/lang/golang/golang/Makefile
+          patch=$(sed -n 's/^GO_VERSION_PATCH:=//p' feeds/packages/lang/golang/golang/Makefile)
+          if [ -z "$patch" ] || [ "$patch" -lt 2 ]; then
+            echo "ERROR: golang patch level '$patch' < 2, xray-core needs go >= 1.26.2"; exit 1
+          fi
+          ./scripts/feeds install -a
+
+      - name: Add TurboACC (firewall4, with SFE/fullcone)
+        run: |
+          cd openwrt
+          curl -sSL https://raw.githubusercontent.com/chenmozhijin/turboacc/luci/add_turboacc.sh -o add_turboacc.sh
+          bash add_turboacc.sh
+          ls package/ | grep -i turboacc || ls package/*/ -d 2>/dev/null | grep -i turboacc || true
+
+      - name: Prepare config (single device R3G, full package set)
+        run: |
+          cd openwrt
+          cat > .config <<'EOF'
+          CONFIG_TARGET_ramips=y
+          CONFIG_TARGET_ramips_mt7621=y
+          CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y
+          # --- LuCI / system ---
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-opkg-zh-cn=y
+          CONFIG_PACKAGE_luci-theme-argon=y
+          CONFIG_PACKAGE_luci-app-argon-config=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_luci-app-filebrowser=y
+          CONFIG_PACKAGE_luci-app-autoreboot=y
+          CONFIG_PACKAGE_luci-app-nlbwmon=y
+          CONFIG_PACKAGE_luci-app-diskman=y
+          CONFIG_PACKAGE_luci-app-eqos=y
+          CONFIG_PACKAGE_luci-app-mwan3=y
+          CONFIG_PACKAGE_luci-app-frpc=y
+          CONFIG_PACKAGE_luci-app-vlmcsd=y
+          CONFIG_PACKAGE_luci-app-hd-idle=y
+          CONFIG_PACKAGE_luci-app-usb-printer=y
+          # --- proxy frontends (all of them, one enabled at a time) ---
+          CONFIG_PACKAGE_luci-app-passwall=y
+          CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y
+          CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Geoview=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SmartDNS=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Haproxy=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_NaiveProxy=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Client=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Server=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadow_TLS=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Simple_Obfs=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Geodata=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Plugin=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray_Plugin=y
+          CONFIG_PACKAGE_luci-app-passwall2=y
+          CONFIG_PACKAGE_luci-i18n-passwall2-zh-cn=y
+          CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_All=y
+          CONFIG_PACKAGE_luci-app-passwall2_Nftables_Transparent_Proxy=y
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Haproxy=y
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Client=y
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Server=y
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Simple_Obfs=y
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_V2ray_Plugin=y
+          CONFIG_PACKAGE_luci-app-ssr-plus=y
+          CONFIG_PACKAGE_luci-i18n-ssr-plus-zh-cn=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Xray=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ChinaDNS_NG=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_DNS2SOCKS=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_DNS2TCP=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_MosDNS=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Hysteria=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Tuic_Client=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadow_TLS=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_IPT2Socks=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Kcptun=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_NaiveProxy=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Redsocks2=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_Libev_Client=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_Libev_Server=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_Simple_Obfs=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_V2ray_Plugin=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Client=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Server=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Trojan=y
+          CONFIG_PACKAGE_luci-app-openclash=y
+          # NOTE: Shadowsocks-Rust client/server intentionally =n in all
+          # three frontends (AX precedent: rust host build broke runs
+          # #1-#7 and filled runner disk; SS function remains via libev).
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client=n
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Server=n
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Client=n
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Server=n
+          # --- proxy cores ---
+          CONFIG_PACKAGE_xray-core=y
+          CONFIG_PACKAGE_sing-box=y
+          CONFIG_PACKAGE_hysteria=y
+          CONFIG_PACKAGE_chinadns-ng=y
+          CONFIG_PACKAGE_geoview=y
+          CONFIG_PACKAGE_haproxy=y
+          CONFIG_PACKAGE_trojan-plus=y
+          CONFIG_PACKAGE_naiveproxy=y
+          CONFIG_PACKAGE_tuic-client=y
+          CONFIG_PACKAGE_shadow-tls=y
+          CONFIG_PACKAGE_simple-obfs=y
+          CONFIG_PACKAGE_v2ray-plugin=y
+          CONFIG_PACKAGE_dns2socks=y
+          CONFIG_PACKAGE_dns2tcp=y
+          CONFIG_PACKAGE_ipt2socks=y
+          CONFIG_PACKAGE_microsocks=y
+          CONFIG_PACKAGE_tcping=y
+          # --- DNS ---
+          CONFIG_PACKAGE_adguardhome=y
+          CONFIG_PACKAGE_luci-app-adguardhome=y
+          CONFIG_PACKAGE_luci-i18n-adguardhome-zh-cn=y
+          CONFIG_PACKAGE_mosdns=y
+          CONFIG_PACKAGE_luci-app-mosdns=y
+          CONFIG_PACKAGE_luci-i18n-mosdns-zh-cn=y
+          CONFIG_PACKAGE_smartdns=y
+          CONFIG_PACKAGE_luci-app-smartdns=y
+          CONFIG_PACKAGE_luci-i18n-smartdns-zh-cn=y
+          CONFIG_PACKAGE_dnsmasq-full=y
+          # --- network ---
+          CONFIG_PACKAGE_tailscale=y
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_iptables-nft=y
+          CONFIG_PACKAGE_ip6tables-nft=y
+          CONFIG_PACKAGE_zerotier=y
+          CONFIG_PACKAGE_luci-app-zerotier=y
+          CONFIG_PACKAGE_wireguard-tools=y
+          CONFIG_PACKAGE_luci-proto-wireguard=y
+          CONFIG_PACKAGE_luci-app-turboacc=y
+          CONFIG_PACKAGE_luci-i18n-turboacc-zh-cn=y
+          CONFIG_PACKAGE_luci-app-upnp=y
+          CONFIG_PACKAGE_miniupnpd=y
+          CONFIG_PACKAGE_luci-app-ddns=y
+          CONFIG_PACKAGE_luci-i18n-ddns-zh-cn=y
+          CONFIG_PACKAGE_ddns-scripts=y
+          CONFIG_PACKAGE_ddns-scripts-services=y
+          CONFIG_PACKAGE_ddns-scripts-cloudflare=y
+          CONFIG_PACKAGE_ddns-scripts-dnspod=y
+          CONFIG_PACKAGE_socat=y
+          CONFIG_PACKAGE_luci-app-wol=y
+          CONFIG_PACKAGE_luci-i18n-wol-zh-cn=y
+          CONFIG_PACKAGE_etherwake=y
+          CONFIG_PACKAGE_luci-app-watchcat=y
+          CONFIG_PACKAGE_luci-i18n-watchcat-zh-cn=y
+          CONFIG_PACKAGE_watchcat=y
+          # --- storage / USB ---
+          CONFIG_PACKAGE_luci-app-samba4=y
+          CONFIG_PACKAGE_luci-i18n-samba4-zh-cn=y
+          CONFIG_PACKAGE_luci-app-vsftpd=y
+          CONFIG_PACKAGE_vsftpd=y
+          CONFIG_PACKAGE_luci-app-aria2=y
+          CONFIG_PACKAGE_aria2=y
+          CONFIG_PACKAGE_block-mount=y
+          CONFIG_PACKAGE_kmod-usb-storage=y
+          CONFIG_PACKAGE_kmod-usb-storage-extras=y
+          CONFIG_PACKAGE_kmod-usb-net=y
+          CONFIG_PACKAGE_kmod-usb-net-rndis=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ether=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
+          CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
+          CONFIG_PACKAGE_kmod-usb-net-asix-ax88179=y
+          CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
+          CONFIG_PACKAGE_kmod-usb-serial=y
+          CONFIG_PACKAGE_kmod-usb-serial-option=y
+          CONFIG_PACKAGE_kmod-usb-serial-wwan=y
+          CONFIG_PACKAGE_kmod-usb-serial-ch341=y
+          CONFIG_PACKAGE_kmod-usb-serial-cp210x=y
+          CONFIG_PACKAGE_kmod-usb-serial-ftdi=y
+          CONFIG_PACKAGE_kmod-fs-ext4=y
+          CONFIG_PACKAGE_kmod-fs-exfat=y
+          CONFIG_PACKAGE_kmod-fs-vfat=y
+          CONFIG_PACKAGE_kmod-fs-ntfs3=y
+          CONFIG_PACKAGE_ntfs-3g=y
+          CONFIG_PACKAGE_e2fsprogs=y
+          CONFIG_PACKAGE_usbutils=y
+          CONFIG_PACKAGE_hd-idle=y
+          EOF
+          make defconfig
+          # Fail fast if any required package was silently dropped
+          # (unknown name / unmet dependency), instead of shipping a
+          # firmware with missing features after hours of compiling.
+          missing=""
+          for p in luci-app-passwall luci-app-passwall2 luci-app-ssr-plus \
+                   luci-app-openclash xray-core sing-box hysteria \
+                   adguardhome luci-app-adguardhome mosdns luci-app-mosdns \
+                   smartdns luci-app-smartdns chinadns-ng \
+                   tailscale zerotier luci-app-zerotier wireguard-tools \
+                   luci-app-turboacc luci-app-upnp luci-app-ddns socat \
+                   luci-app-wol luci-app-watchcat \
+                   luci-app-samba4 luci-app-vsftpd luci-theme-argon \
+                   luci-app-ttyd luci-app-filebrowser luci-app-autoreboot \
+                   luci-app-nlbwmon dnsmasq-full; do
+            grep -qx "CONFIG_PACKAGE_${p}=y" .config || missing="$missing $p"
+          done
+          if [ -n "$missing" ]; then
+            echo "ERROR: required packages missing from .config:$missing"
+            exit 1
+          fi
+          if grep -qE '^CONFIG_PACKAGE_(shadowsocks-rust|rust)=y' .config; then
+            echo 'ERROR: rust still selected'; grep -E 'rust' .config; exit 1
+          fi
+          grep -c '^CONFIG_PACKAGE_.*=y' .config
+          grep -E 'DEVICE_xiaomi|passwall|openclash|tailscale|turboacc' .config | head -30
+
+      - name: Embed OpenClash mihomo core (mipsle-softfloat)
+        run: |
+          mkdir -p openwrt/files/etc/openclash/core
+          curl -L --retry 3 -o /tmp/clash-meta.tar.gz \
+            https://raw.githubusercontent.com/vernesong/OpenClash/core/master/meta/clash-linux-mipsle-softfloat.tar.gz
+          tar -xzf /tmp/clash-meta.tar.gz -C /tmp
+          ls -lh /tmp/clash* 2>/dev/null || true
+          install -m 0755 /tmp/clash openwrt/files/etc/openclash/core/clash_meta
+          ls -lh openwrt/files/etc/openclash/core/
+
+      - name: Download sources
+        run: |
+          cd openwrt
+          go_mm=$(sed -n 's/^GO_VERSION_MAJOR_MINOR:=//p' feeds/packages/lang/golang/golang/Makefile)
+          go_patch=$(sed -n 's/^GO_VERSION_PATCH:=//p' feeds/packages/lang/golang/golang/Makefile)
+          go_hash=$(sed -n 's/^PKG_HASH:=//p' feeds/packages/lang/golang/golang/Makefile)
+          echo "golang feed: $go_mm.$go_patch hash=$go_hash"
+          rm -f dl/go1.*.src.tar.gz
+          make download -j8 || make download -j1 V=s
+          find dl -size -1024c -delete
+          df -h /
+
+      - name: Verify host Go version (fail fast)
+        run: |
+          cd openwrt
+          make package/golang/host/compile -j"$(nproc)" || \
+            make package/golang/host/compile -j1 V=s
+          go_bin=$(find staging_dir -path '*/lib/go-cross/bin/go' -type f | head -1)
+          if [ -z "$go_bin" ]; then
+            echo "ERROR: host go binary not found under staging_dir"
+            find staging_dir -name 'go' -maxdepth 6 2>/dev/null | head -20
+            exit 1
+          fi
+          "$go_bin" version
+          go_patch=$("$go_bin" version | sed -n 's/.*go1\.26\.\([0-9]*\).*/\1/p')
+          if [ -z "$go_patch" ] || [ "$go_patch" -lt 2 ]; then
+            echo "ERROR: host go patch level '$go_patch' < 2, xray-core needs go >= 1.26.2"
+            exit 1
+          fi
+          echo "OK: host go >= 1.26.2"
+
+      - name: Compile stage 1 (tools, toolchain, kernel)
+        run: |
+          df -h /
+          du -sh openwrt openwrt/dl openwrt/feeds 2>/dev/null || true
+          cd openwrt
+          make tools/compile toolchain/compile target/compile -j$(($(nproc)+1)) || \
+            { df -h /; du -sh ./* 2>/dev/null | sort -h | tail -20; \
+              make tools/compile toolchain/compile target/compile -j1 V=s; }
+          df -h /
+          du -sh . build_dir staging_dir dl 2>/dev/null || true
+
+      - name: Save stage 1 tree for stage 2
+        uses: actions/cache/save@v4
+        with:
+          path: openwrt
+          key: r3g-stage1-${{ github.run_id }}-${{ github.run_attempt }}
+
+  build:
+    name: Stage 2 (packages + image)
+    needs: stage1
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost \
+            /usr/share/swift /usr/local/share/powershell /opt/microsoft \
+            /usr/local/lib/node_modules /opt/az /usr/share/miniconda \
+            /opt/google/chrome /usr/local/share/chromium
+          sudo docker system prune --all --force --volumes || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gcc-multilib g++-multilib gettext \
+            genisoimage git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool llvm lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf \
+            python3 python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          sudo apt-get clean
+          df -h /
+
+      - name: Restore stage 1 tree
+        uses: actions/cache/restore@v4
+        with:
+          path: openwrt
+          key: r3g-stage1-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+
+      - name: Verify host Go version (fail fast)
+        run: |
+          cd openwrt
+          make package/golang/host/compile -j"$(nproc)" || \
+            make package/golang/host/compile -j1 V=s
+          go_bin=$(find staging_dir -path '*/lib/go-cross/bin/go' -type f | head -1)
+          if [ -z "$go_bin" ]; then
+            echo "ERROR: host go binary not found under staging_dir"
+            find staging_dir -name 'go' -maxdepth 6 2>/dev/null | head -20
+            exit 1
+          fi
+          "$go_bin" version
+          go_patch=$("$go_bin" version | sed -n 's/.*go1\.26\.\([0-9]*\).*/\1/p')
+          if [ -z "$go_patch" ] || [ "$go_patch" -lt 2 ]; then
+            echo "ERROR: host go patch level '$go_patch' < 2, xray-core needs go >= 1.26.2"
+            exit 1
+          fi
+          echo "OK: host go >= 1.26.2"
+
+      - name: Compile stage 2 (packages + image)
+        run: |
+          df -h /
+          du -sh openwrt openwrt/dl openwrt/feeds 2>/dev/null || true
+          cd openwrt
+          make -j$(($(nproc)+1)) || { df -h /; du -sh ./* 2>/dev/null | sort -h | tail -20; make -j1 V=s; }
+          df -h /
+
+      - name: Collect and verify firmware
+        run: |
+          mkdir -p out
+          cp openwrt/bin/targets/ramips/mt7621/*mi-router-3g* out/ 2>/dev/null || true
+          cp openwrt/bin/targets/ramips/mt7621/*.manifest out/ 2>/dev/null || true
+          ls -lh out/
+          sha256sum out/* | tee out/sha256sums.txt
+          # Verify key packages are really in the image manifest.
+          manifest=$(ls out/*.manifest | head -1)
+          echo "manifest: $manifest"
+          for p in luci-app-passwall luci-app-passwall2 luci-app-ssr-plus \
+                   luci-app-openclash xray-core sing-box hysteria \
+                   adguardhome mosdns smartdns chinadns-ng \
+                   tailscale zerotier luci-app-turboacc luci-app-watchcat \
+                   luci-app-samba4 luci-theme-argon; do
+            grep -E "^${p} - " "$manifest" || { echo "ERROR: $p not in manifest"; exit 1; }
+          done
+          # Image must fit the 117.5MB ubi partition.
+          for f in out/*sysupgrade* out/*rootfs0*; do
+            [ -f "$f" ] || continue
+            size=$(stat -c%s "$f")
+            echo "$f $size bytes"
+            if [ "$size" -gt 117440512 ]; then
+              echo "ERROR: $f exceeds ubi partition size"; exit 1
+            fi
+          done
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r3g-firmware
+          path: out/
+          retention-days: 30

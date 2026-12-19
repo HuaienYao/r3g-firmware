@@ -1,7 +1,10 @@
 name: Build R3G firmware (ImmortalWrt 24.10 full)
 
 # Xiaomi Mi Router 3G (mir3g, ramips/mt7621, 256MB RAM, 128MB NAND)
-# Full-feature build: everything preinstalled in squashfs, no feature cuts.
+# Full-feature build: everything preinstalled in squashfs.
+# Run #4 image was 132.8MB > 117.5MiB ubi partition; user chose
+# option A (2026-12-20): drop filebrowser + frpc, keep everything else,
+# plus squashfs/geodata/dashboard dedup to reserve ~10MiB overlay.
 # Two-stage build with Actions-cache handoff (AX3000T run #9 hit the
 # 350m single-job limit with zero compile errors; run #10 succeeded
 # with this split). Stage 1: tools/toolchain/kernel. Stage 2: packages+image.
@@ -111,6 +114,45 @@ jobs:
           [ -f target/linux/generic/hack-6.6/953-net-patch-linux-kernel-to-support-shortcut-fe.patch ] || { echo "ERROR: TurboACC 953 patch missing"; exit 1; }
           ls package/ | grep -i turboacc || ls package/*/ -d 2>/dev/null | grep -i turboacc || true
 
+      - name: Dedup OpenClash geodata/dashboard (size, no feature cut)
+        run: |
+          cd openwrt
+          # Run #4 rootfs was ~123.5MiB vs 117.5MiB ubi. Besides the
+          # user-approved filebrowser+frpc cut, dedup data that is
+          # already in the image twice:
+          # 1) OpenClash ships its own GeoSite.dat (~10MB raw, from
+          #    Loyalsoldier v2ray-rules-dat); v2ray-geosite ships the
+          #    same database at /usr/share/v2ray/geosite.dat. Replace
+          #    the OpenClash copy with a symlink to the shared one.
+          #    (OpenClash online GeoSite updates would write through
+          #    the symlink and update the shared file -- acceptable.)
+          echo '--- geosite files in openclash feed ---'
+          find feeds/openclash -iname '*geosite*' -exec ls -lh {} \;
+          geosite_oc=$(find feeds/openclash -iname 'GeoSite.dat' -type f | head -1)
+          if [ -z "$geosite_oc" ]; then
+            echo 'ERROR: OpenClash GeoSite.dat not found, dedup target unknown'
+            find feeds/openclash -iname '*.dat' | head -20
+            exit 1
+          fi
+          rm -f "$geosite_oc"
+          ln -s /usr/share/v2ray/geosite.dat "$geosite_oc"
+          ls -l "$geosite_oc"
+          # 2) OpenClash bundles multiple dashboards (metacubexd is the
+          #    default UI; zashboard is an alternative). Keep only
+          #    metacubexd, drop zashboard (~half of ~7.8MB raw total).
+          echo '--- dashboard dirs in openclash feed ---'
+          find feeds/openclash -type d \( -iname '*metacubexd*' -o -iname '*zashboard*' -o -iname 'ui' \) | head -20
+          if ! find feeds/openclash -type d -iname '*metacubexd*' | grep -q .; then
+            echo 'ERROR: metacubexd dashboard not found, refusing to drop zashboard blindly'
+            find feeds/openclash -type d -iname '*dashboard*' -o -type d -iname 'ui' | head -20
+            exit 1
+          fi
+          find feeds/openclash -type d -iname '*zashboard*' -prune -exec rm -rf {} +
+          echo '--- after dedup ---'
+          find feeds/openclash -iname '*geosite*' -exec ls -lh {} \;
+          find feeds/openclash -type d \( -iname '*metacubexd*' -o -iname '*zashboard*' \) | head -20
+          du -sh feeds/openclash/luci-app-openclash/root 2>/dev/null || true
+
       - name: Prepare config (single device R3G, full package set)
         run: |
           cd openwrt
@@ -118,6 +160,10 @@ jobs:
           CONFIG_TARGET_ramips=y
           CONFIG_TARGET_ramips_mt7621=y
           CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y
+          # 1024KiB squashfs blocks compress better than the 256KiB
+          # default (run #4 oversize); tradeoff is slightly higher
+          # RAM use on random reads, acceptable with 256MB RAM.
+          CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024
           # --- LuCI / system ---
           CONFIG_PACKAGE_luci=y
           # luci-ssl (mbedtls variant) pulls libustream-mbedtls, which
@@ -132,13 +178,11 @@ jobs:
           CONFIG_PACKAGE_luci-theme-argon=y
           CONFIG_PACKAGE_luci-app-argon-config=y
           CONFIG_PACKAGE_luci-app-ttyd=y
-          CONFIG_PACKAGE_luci-app-filebrowser=y
           CONFIG_PACKAGE_luci-app-autoreboot=y
           CONFIG_PACKAGE_luci-app-nlbwmon=y
           CONFIG_PACKAGE_luci-app-diskman=y
           CONFIG_PACKAGE_luci-app-eqos=y
           CONFIG_PACKAGE_luci-app-mwan3=y
-          CONFIG_PACKAGE_luci-app-frpc=y
           CONFIG_PACKAGE_luci-app-vlmcsd=y
           CONFIG_PACKAGE_luci-app-hd-idle=y
           CONFIG_PACKAGE_luci-app-usb-printer=y
@@ -204,6 +248,10 @@ jobs:
           CONFIG_PACKAGE_hysteria=y
           CONFIG_PACKAGE_chinadns-ng=y
           CONFIG_PACKAGE_geoview=y
+          # Explicit: OpenClash GeoSite.dat is symlinked to this
+          # package's geosite.dat (dedup step below), so it must
+          # always be in the image.
+          CONFIG_PACKAGE_v2ray-geosite=y
           CONFIG_PACKAGE_haproxy=y
           CONFIG_PACKAGE_trojan-plus=y
           CONFIG_PACKAGE_naiveproxy=y
@@ -299,7 +347,7 @@ jobs:
                    luci-app-turboacc luci-app-upnp luci-app-ddns socat \
                    luci-app-wol luci-app-watchcat \
                    luci-app-samba4 luci-app-vsftpd luci-theme-argon \
-                   luci-app-ttyd luci-app-filebrowser luci-app-autoreboot \
+                   luci-app-ttyd luci-app-autoreboot v2ray-geosite \
                    luci-app-nlbwmon dnsmasq-full luci-ssl-openssl; do
             grep -qx "CONFIG_PACKAGE_${p}=y" .config || missing="$missing $p"
           done
@@ -319,6 +367,13 @@ jobs:
             echo "ERROR: expected exactly 1 libustream variant =y, got $ustream_count"
             exit 1
           fi
+          # Option A cuts must really be out, and the squashfs block
+          # size must really have taken effect (verify, don't assume).
+          if grep -qE '^CONFIG_PACKAGE_(luci-app-filebrowser|filebrowser|luci-app-frpc|frpc)=y' .config; then
+            echo 'ERROR: filebrowser/frpc still selected'; grep -E 'filebrowser|frpc' .config; exit 1
+          fi
+          grep -qx 'CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024' .config || {
+            echo 'ERROR: squashfs block size not 1024'; grep SQUASHFS .config; exit 1; }
           grep -c '^CONFIG_PACKAGE_.*=y' .config
           grep -E 'DEVICE_xiaomi|passwall|openclash|tailscale|turboacc' .config | head -30
 
@@ -464,19 +519,56 @@ jobs:
                    luci-app-samba4 luci-theme-argon; do
             grep -E "^${p} - " "$manifest" || { echo "ERROR: $p not in manifest"; exit 1; }
           done
-          # Image must fit the 117.5MB ubi partition.
-          for f in out/*sysupgrade* out/*rootfs0*; do
+          # Largest files in the assembled rootfs (diagnosis for any
+          # future oversize, printed before the size verdict).
+          rootfs_dir=$(find openwrt/build_dir -maxdepth 3 -type d -name 'root-*' | head -1)
+          echo "rootfs dir: $rootfs_dir"
+          if [ -n "$rootfs_dir" ]; then
+            du -ah "$rootfs_dir" 2>/dev/null | sort -rh | head -40 || true
+            # Verify dedup survived package install (symlink not
+            # dereferenced, zashboard really gone).
+            echo '--- dedup verification in rootfs ---'
+            find "$rootfs_dir" -iname '*geosite*' -exec ls -lh {} \; || true
+            find "$rootfs_dir" -type d \( -iname '*metacubexd*' -o -iname '*zashboard*' \) || true
+          fi
+          # Size check, correct basis (run #4 lesson): the sysupgrade
+          # file is a tar of kernel + root; only the root component
+          # goes into the ubi partition (117.5MiB = 123207680 bytes),
+          # and ~10MiB must remain for the writable overlay
+          # (config, Tailscale state, subscriptions, rules).
+          # So root must be <= 107.5MiB = 112721920 bytes.
+          ubi_bytes=123207680
+          root_limit=112721920
+          for f in out/*sysupgrade*; do
             [ -f "$f" ] || continue
-            size=$(stat -c%s "$f")
-            echo "$f $size bytes"
-            if [ "$size" -gt 117440512 ]; then
-              echo "ERROR: $f exceeds ubi partition size"; exit 1
+            echo "$f $(stat -c%s "$f") bytes (tar: kernel+root)"
+            rm -rf /tmp/sysup && mkdir -p /tmp/sysup
+            tar -xf "$f" -C /tmp/sysup
+            find /tmp/sysup -type f -exec ls -l {} \;
+            root_file=$(find /tmp/sysup -type f -name '*root*' | head -1)
+            if [ -z "$root_file" ]; then
+              echo "ERROR: no root component found inside $f"; exit 1
             fi
+            root_size=$(stat -c%s "$root_file")
+            overlay_est=$((ubi_bytes - root_size))
+            echo "root component: $root_file $root_size bytes"
+            echo "estimated overlay: $overlay_est bytes ($((overlay_est / 1048576)) MiB)"
+            if [ "$root_size" -gt "$root_limit" ]; then
+              echo "ERROR: root $root_size > limit $root_limit (ubi 117.5MiB minus 10MiB overlay reserve)"
+              exit 1
+            fi
+            echo "OK: root fits ubi with >=10MiB overlay reserve"
           done
 
       - name: Upload firmware artifact
+        # always(): even when Collect fails the size check, upload
+        # whatever was produced so the oversize can be diagnosed
+        # from the artifact instead of only from logs (run #4 had
+        # no artifact at all).
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: r3g-firmware
           path: out/
+          if-no-files-found: warn
           retention-days: 30

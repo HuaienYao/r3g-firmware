@@ -183,7 +183,9 @@ jobs:
           CONFIG_PACKAGE_luci-app-diskman=y
           CONFIG_PACKAGE_luci-app-eqos=y
           CONFIG_PACKAGE_luci-app-mwan3=y
-          CONFIG_PACKAGE_luci-app-vlmcsd=y
+          # vlmcsd cut 2026-12-20 (user choice, run #6 size trim)
+          CONFIG_PACKAGE_luci-app-vlmcsd=n
+          CONFIG_PACKAGE_vlmcsd=n
           CONFIG_PACKAGE_luci-app-hd-idle=y
           CONFIG_PACKAGE_luci-app-usb-printer=y
           # --- proxy frontends (all of them, one enabled at a time) ---
@@ -224,7 +226,9 @@ jobs:
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Tuic_Client=y
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadow_TLS=y
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_IPT2Socks=y
-          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Kcptun=y
+          # Kcptun cut 2026-12-20 (user choice, run #6 size trim)
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Kcptun=n
+          CONFIG_PACKAGE_kcptun-client=n
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_NaiveProxy=y
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Redsocks2=y
           CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_Libev_Client=y
@@ -371,6 +375,11 @@ jobs:
           # size must really have taken effect (verify, don't assume).
           if grep -qE '^CONFIG_PACKAGE_(luci-app-filebrowser|filebrowser|luci-app-frpc|frpc)=y' .config; then
             echo 'ERROR: filebrowser/frpc still selected'; grep -E 'filebrowser|frpc' .config; exit 1
+          fi
+          # Run #6 cuts (kcptun + vlmcsd, user choice 2026-12-20)
+          # must really be out before the long compile starts.
+          if grep -qE '^CONFIG_PACKAGE_(kcptun-client|luci-app-vlmcsd|vlmcsd)=y' .config; then
+            echo 'ERROR: kcptun/vlmcsd still selected'; grep -E 'kcptun|vlmcsd' .config; exit 1
           fi
           grep -qx 'CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024' .config || {
             echo 'ERROR: squashfs block size not 1024'; grep SQUASHFS .config; exit 1; }

@@ -120,7 +120,12 @@ jobs:
           CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y
           # --- LuCI / system ---
           CONFIG_PACKAGE_luci=y
-          CONFIG_PACKAGE_luci-ssl=y
+          # luci-ssl (mbedtls variant) pulls libustream-mbedtls, which
+          # clashes at package/install with the libustream-openssl in
+          # ImmortalWrt's default set (run #3 failure: both provide
+          # lib/libustream-ssl.so). Use the openssl variant so exactly
+          # one ustream-ssl backend is selected.
+          CONFIG_PACKAGE_luci-ssl-openssl=y
           CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
           CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
           CONFIG_PACKAGE_luci-i18n-opkg-zh-cn=y
@@ -295,7 +300,7 @@ jobs:
                    luci-app-wol luci-app-watchcat \
                    luci-app-samba4 luci-app-vsftpd luci-theme-argon \
                    luci-app-ttyd luci-app-filebrowser luci-app-autoreboot \
-                   luci-app-nlbwmon dnsmasq-full; do
+                   luci-app-nlbwmon dnsmasq-full luci-ssl-openssl; do
             grep -qx "CONFIG_PACKAGE_${p}=y" .config || missing="$missing $p"
           done
           if [ -n "$missing" ]; then
@@ -304,6 +309,15 @@ jobs:
           fi
           if grep -qE '^CONFIG_PACKAGE_(shadowsocks-rust|rust)=y' .config; then
             echo 'ERROR: rust still selected'; grep -E 'rust' .config; exit 1
+          fi
+          # Exactly one ustream-ssl backend may be selected: two variants
+          # both provide lib/libustream-ssl.so and only clash at
+          # package/install, after the full stage 2 compile (run #3).
+          ustream_count=$(grep -cE '^CONFIG_PACKAGE_libustream-(openssl|mbedtls|wolfssl)=y' .config || true)
+          grep -E 'libustream' .config || true
+          if [ "$ustream_count" != "1" ]; then
+            echo "ERROR: expected exactly 1 libustream variant =y, got $ustream_count"
+            exit 1
           fi
           grep -c '^CONFIG_PACKAGE_.*=y' .config
           grep -E 'DEVICE_xiaomi|passwall|openclash|tailscale|turboacc' .config | head -30

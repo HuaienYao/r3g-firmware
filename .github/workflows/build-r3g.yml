@@ -92,6 +92,18 @@ jobs:
           cd openwrt
           curl -sSL https://raw.githubusercontent.com/chenmozhijin/turboacc/luci/add_turboacc.sh -o add_turboacc.sh
           bash add_turboacc.sh
+          # Run #1 failure: ImmortalWrt 24.10 already ships
+          # hack-6.6/952-net-conntrack-events-support-multiple-registrant.patch,
+          # and add_turboacc.sh adds the same feature again as
+          # 952-add-net-conntrack-...; applying both fails in
+          # toolchain/kernel-headers. Keep the upstream patch (same
+          # register/unregister + NF_CONNTRACK_CHAIN_EVENTS API, adapted to
+          # this kernel), drop TurboACC's duplicate copy.
+          if [ -f target/linux/generic/hack-6.6/952-net-conntrack-events-support-multiple-registrant.patch ]; then
+            rm -f target/linux/generic/hack-6.6/952-add-net-conntrack-events-support-multiple-registrant.patch
+          fi
+          ls target/linux/generic/hack-6.6/952-*.patch
+          [ "$(ls target/linux/generic/hack-6.6/952-*.patch | wc -l)" = "1" ] || { echo "ERROR: duplicate 952 conntrack patch"; exit 1; }
           ls package/ | grep -i turboacc || ls package/*/ -d 2>/dev/null | grep -i turboacc || true
 
       - name: Prepare config (single device R3G, full package set)

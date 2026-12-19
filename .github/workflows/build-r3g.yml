@@ -96,14 +96,19 @@ jobs:
           # hack-6.6/952-net-conntrack-events-support-multiple-registrant.patch,
           # and add_turboacc.sh adds the same feature again as
           # 952-add-net-conntrack-...; applying both fails in
-          # toolchain/kernel-headers. Keep the upstream patch (same
-          # register/unregister + NF_CONNTRACK_CHAIN_EVENTS API, adapted to
-          # this kernel), drop TurboACC's duplicate copy.
-          if [ -f target/linux/generic/hack-6.6/952-net-conntrack-events-support-multiple-registrant.patch ]; then
-            rm -f target/linux/generic/hack-6.6/952-add-net-conntrack-events-support-multiple-registrant.patch
-          fi
-          ls target/linux/generic/hack-6.6/952-*.patch
+          # toolchain/kernel-headers.
+          # Run #2 failure: keeping the upstream 952 and dropping
+          # TurboACC's copy breaks TurboACC's 953 shortcut-fe patch,
+          # whose ecache hunks are written against TurboACC's 952
+          # (extern register/unregister + chain-notifier aliases).
+          # So keep TurboACC's matched 952+953 pair and drop the
+          # upstream 952 instead (add_turboacc.sh only removes a
+          # same-named file, which vanilla OpenWrt does not ship).
+          rm -f target/linux/generic/hack-6.6/952-net-conntrack-events-support-multiple-registrant.patch
+          ls target/linux/generic/hack-6.6/952-*.patch target/linux/generic/hack-6.6/953-*.patch
           [ "$(ls target/linux/generic/hack-6.6/952-*.patch | wc -l)" = "1" ] || { echo "ERROR: duplicate 952 conntrack patch"; exit 1; }
+          [ -f target/linux/generic/hack-6.6/952-add-net-conntrack-events-support-multiple-registrant.patch ] || { echo "ERROR: TurboACC 952 patch missing"; exit 1; }
+          [ -f target/linux/generic/hack-6.6/953-net-patch-linux-kernel-to-support-shortcut-fe.patch ] || { echo "ERROR: TurboACC 953 patch missing"; exit 1; }
           ls package/ | grep -i turboacc || ls package/*/ -d 2>/dev/null | grep -i turboacc || true
 
       - name: Prepare config (single device R3G, full package set)
